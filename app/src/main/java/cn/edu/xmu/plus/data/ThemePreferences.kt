@@ -84,6 +84,7 @@ data class ThemeSettings(
     val ddlReminderEnabled: Boolean = false,
     val autoCheckUpdatesEnabled: Boolean = true,
     val debugModeEnabled: Boolean = false,
+    val startupPermissionsRequested: Boolean = false,
 )
 
 class ThemePreferencesRepository(private val context: Context) {
@@ -98,6 +99,7 @@ class ThemePreferencesRepository(private val context: Context) {
         val DDL_REMINDER_ENABLED = booleanPreferencesKey("ddl_reminder_enabled")
         val AUTO_CHECK_UPDATES_ENABLED = booleanPreferencesKey("auto_check_updates_enabled")
         val DEBUG_MODE_ENABLED = booleanPreferencesKey("debug_mode_enabled")
+        val STARTUP_PERMISSIONS_REQUESTED = booleanPreferencesKey("startup_permissions_requested")
     }
 
     val themeSettings: Flow<ThemeSettings> = context.themeDataStore.data.map { prefs ->
@@ -114,6 +116,7 @@ class ThemePreferencesRepository(private val context: Context) {
             ddlReminderEnabled = prefs[Keys.DDL_REMINDER_ENABLED] ?: false,
             autoCheckUpdatesEnabled = prefs[Keys.AUTO_CHECK_UPDATES_ENABLED] ?: true,
             debugModeEnabled = prefs[Keys.DEBUG_MODE_ENABLED] ?: false,
+            startupPermissionsRequested = prefs[Keys.STARTUP_PERMISSIONS_REQUESTED] ?: false,
         )
     }
 
@@ -168,6 +171,12 @@ class ThemePreferencesRepository(private val context: Context) {
     suspend fun setDebugModeEnabled(enabled: Boolean) {
         context.themeDataStore.edit { prefs ->
             prefs[Keys.DEBUG_MODE_ENABLED] = enabled
+        }
+    }
+
+    suspend fun setStartupPermissionsRequested(requested: Boolean) {
+        context.themeDataStore.edit { prefs ->
+            prefs[Keys.STARTUP_PERMISSIONS_REQUESTED] = requested
         }
     }
 }

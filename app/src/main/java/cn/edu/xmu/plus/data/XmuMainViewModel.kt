@@ -543,6 +543,31 @@ class XmuMainViewModel(application: Application) : AndroidViewModel(application)
         return result
     }
 
+    suspend fun submitRadarCheckIn(rollcallId: Long, position: RadarPosition): CheckInApiResult {
+        if (_uiState.value.isDemoMode || currentUserId == null) {
+            delay(500)
+            return CheckInApiResult.Success("雷达定位签到成功（演示预览模式）")
+        }
+        val currentApi = api ?: return CheckInApiResult.Error("网络客户端未就绪")
+        val store = sessionStore ?: return CheckInApiResult.Error("会话存储未就绪")
+        val deviceId = store.getOrCreateDeviceId()
+        DebugLogStore.log(
+            "ROLLCALL",
+            "提交雷达签到 rollcallId=$rollcallId provider=${position.provider.ifBlank { "unknown" }} acc=${position.accuracy?.toInt() ?: -1}m",
+        )
+        val result = currentApi.answerRadarRollcall(rollcallId, position, deviceId)
+        when (result) {
+            is CheckInApiResult.Success -> {
+                DebugLogStore.log("ROLLCALL", "雷达签到成功: ${result.message}")
+                refreshRollcalls()
+            }
+            is CheckInApiResult.Error -> {
+                DebugLogStore.log("ROLLCALL", "雷达签到失败 code=${result.errorCode} msg=${result.message}", "ERR")
+            }
+        }
+        return result
+    }
+
     suspend fun submitQrCheckIn(rawQrContent: String): CheckInApiResult {
         val formatKind = when {
             rawQrContent.trim().startsWith("{") -> "JSON"

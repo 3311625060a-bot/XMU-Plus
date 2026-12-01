@@ -57,6 +57,7 @@ import cn.edu.xmu.plus.data.DarkModePreference
 import cn.edu.xmu.plus.data.DockStyle
 import cn.edu.xmu.plus.data.HomeworkDetailUiState
 import cn.edu.xmu.plus.data.PickedLocalFile
+import cn.edu.xmu.plus.data.RadarPosition
 import cn.edu.xmu.plus.data.RollcallHistoryUiState
 import cn.edu.xmu.plus.data.ThemeSettings
 import cn.edu.xmu.plus.data.UpdateCheckResult
@@ -69,6 +70,7 @@ import cn.edu.xmu.plus.ui.components.LocalHapticsEnabled
 import cn.edu.xmu.plus.ui.components.LocalSharedElementEnabled
 import cn.edu.xmu.plus.ui.components.MainDestination
 import cn.edu.xmu.plus.ui.components.PasscodeCheckInSheet
+import cn.edu.xmu.plus.ui.components.RadarCheckInSheet
 import cn.edu.xmu.plus.ui.screens.CoursesScreen
 import cn.edu.xmu.plus.ui.screens.GlobalSearchScreen
 import cn.edu.xmu.plus.ui.screens.HomeScreen
@@ -141,6 +143,7 @@ fun XmuPlusApp(
     onIndexSearchResources: () -> Unit,
     onSubmitPasscodeCheckIn: suspend (Long, String) -> CheckInApiResult,
     onSubmitQrCheckIn: suspend (String) -> CheckInApiResult,
+    onSubmitRadarCheckIn: suspend (Long, RadarPosition) -> CheckInApiResult,
     onResolvePickedFile: (Uri) -> PickedLocalFile,
     onSubmitHomework: suspend (Long, String, List<PickedLocalFile>, Long?, (Float, String) -> Unit) -> Result<Unit>,
     onResolveAttachmentPreview: suspend (Long, String) -> Result<AttachmentPreviewInfo>,
@@ -164,6 +167,7 @@ fun XmuPlusApp(
 
     var passcodeTarget by remember { mutableStateOf<ActiveRollcall?>(null) }
     var showPasscodeSheet by remember { mutableStateOf(false) }
+    var radarTarget by remember { mutableStateOf<ActiveRollcall?>(null) }
     var homeworkFilter by remember { mutableStateOf(HomeworkFilter.ALL) }
     var pendingCourseId by remember { mutableStateOf<Long?>(null) }
 
@@ -301,6 +305,9 @@ fun XmuPlusApp(
                                     onOpenPasscodeCheckIn = { rollcall ->
                                         passcodeTarget = rollcall
                                         showPasscodeSheet = true
+                                    },
+                                    onOpenRadarCheckIn = { rollcall ->
+                                        radarTarget = rollcall
                                     },
                                     onOpenRollcallHistory = { navController.navigate(ROUTE_ROLLCALL_HISTORY) },
                                     onOpenHomeworkDetail = { hwId, sourceTag ->
@@ -537,6 +544,15 @@ fun XmuPlusApp(
             onRefreshRollcalls = onRefreshRollcalls,
             onSubmitPasscode = onSubmitPasscodeCheckIn,
             onDismiss = { showPasscodeSheet = false },
+        )
+    }
+
+    radarTarget?.let { target ->
+        RadarCheckInSheet(
+            rollcall = target,
+            isDemoMode = dashboardState.isDemoMode,
+            onSubmitRadarCheckIn = onSubmitRadarCheckIn,
+            onDismiss = { radarTarget = null },
         )
     }
 

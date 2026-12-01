@@ -42,6 +42,7 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Dialpad
 import androidx.compose.material.icons.rounded.LightMode
+import androidx.compose.material.icons.rounded.MyLocation
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -102,6 +103,7 @@ fun HomeScreen(
     onToggleDarkMode: (currentlyDark: Boolean) -> Unit,
     onOpenQrCheckIn: () -> Unit,
     onOpenPasscodeCheckIn: (ActiveRollcall?) -> Unit,
+    onOpenRadarCheckIn: (ActiveRollcall) -> Unit,
     onOpenRollcallHistory: () -> Unit,
     onOpenHomeworkDetail: (Long, String) -> Unit,
     onOpenPendingHomework: () -> Unit,
@@ -129,7 +131,10 @@ fun HomeScreen(
         }
     }
 
-    val activeRollcall = dashboardState.activeRollcalls.firstOrNull()
+    val activeRollcalls = dashboardState.activeRollcalls
+    val activeNumberRollcall = remember(activeRollcalls) {
+        activeRollcalls.firstOrNull { it.type == "number" || it.isNumber }
+    }
     val pendingHomeworks = remember(dashboardState.homeworks) {
         dashboardState.homeworks.filter { it.status == HomeworkStatus.PENDING }
     }
@@ -182,22 +187,26 @@ fun HomeScreen(
                 // Live Active Rollcall Banner
                 item {
                     AnimatedVisibility(
-                        visible = activeRollcall != null,
+                        visible = activeRollcalls.isNotEmpty(),
                         enter = fadeIn(tween(130)) + expandVertically(tween(150)),
                         exit = shrinkVertically(tween(120)),
                     ) {
-                        activeRollcall?.let { rollcall ->
-                            LiveRollcallHeroCard(
-                                rollcall = rollcall,
-                                onClick = {
-                                    if (rollcall.type == "qr") {
-                                        onOpenQrCheckIn()
-                                    } else {
-                                        onOpenPasscodeCheckIn(rollcall)
-                                    }
-                                },
-                                modifier = Modifier.padding(horizontal = 20.dp),
-                            )
+                        Column(
+                            modifier = Modifier.padding(horizontal = 20.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            activeRollcalls.forEach { rollcall ->
+                                LiveRollcallHeroCard(
+                                    rollcall = rollcall,
+                                    onClick = {
+                                        when {
+                                            rollcall.isRadar || rollcall.type == "radar" -> onOpenRadarCheckIn(rollcall)
+                                            rollcall.type == "qr" -> onOpenQrCheckIn()
+                                            else -> onOpenPasscodeCheckIn(rollcall)
+                                        }
+                                    },
+                                )
+                            }
                         }
                     }
                 }
@@ -210,7 +219,7 @@ fun HomeScreen(
                     ) {
                         CheckInActionCardsRow(
                             onOpenQrCheckIn = onOpenQrCheckIn,
-                            onOpenPasscodeCheckIn = { onOpenPasscodeCheckIn(activeRollcall) },
+                            onOpenPasscodeCheckIn = { onOpenPasscodeCheckIn(activeNumberRollcall) },
                         )
                         FrostedGlassCard(
                             shape = RoundedCornerShape(16.dp),
@@ -591,6 +600,14 @@ private fun LiveRollcallHeroCard(
         ),
         label = "pulseAlpha",
     )
+    val isRadar = rollcall.isRadar || rollcall.type == "radar"
+    val methodLabel = when {
+        isRadar -> "雷达定位签到"
+        rollcall.type == "qr" -> "二维码签到"
+        rollcall.type == "number" || rollcall.isNumber -> "数字口令签到"
+        rollcall.type == "self_registration" -> "自主签到"
+        else -> "课堂签到"
+    }
 
     FrostedGlassCard(
         modifier = modifier
@@ -644,7 +661,7 @@ private fun LiveRollcallHeroCard(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = "${rollcall.teacher} · ${if (rollcall.type == "qr") "二维码签到" else "数字口令签到"}",
+                    text = "${rollcall.teacher} · $methodLabel",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -661,13 +678,13 @@ private fun LiveRollcallHeroCard(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = "立即签到",
+                        text = if (isRadar) "雷达签到" else "立即签到",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onPrimary,
                     )
                     Spacer(modifier = Modifier.width(4.dp))
                     Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
+                        imageVector = if (isRadar) Icons.Rounded.MyLocation else Icons.AutoMirrored.Rounded.ArrowForward,
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.onPrimary,
                         modifier = Modifier.size(14.dp),

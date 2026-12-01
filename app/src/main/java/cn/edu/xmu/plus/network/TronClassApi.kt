@@ -11,6 +11,7 @@ import cn.edu.xmu.plus.data.CourseItem
 import cn.edu.xmu.plus.data.CoursewareItem
 import cn.edu.xmu.plus.data.HomeworkItem
 import cn.edu.xmu.plus.data.HomeworkStatus
+import cn.edu.xmu.plus.data.RadarPosition
 import cn.edu.xmu.plus.data.RollcallHistoryItem
 import cn.edu.xmu.plus.data.RollcallRecordStatus
 import cn.edu.xmu.plus.data.SemesterItem
@@ -48,6 +49,54 @@ import java.io.File
 import java.io.IOException
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
+import kotlin.math.roundToInt
+
+internal fun resolveOngoingRollcallType(
+    isRadar: Boolean,
+    isNumber: Boolean,
+    rawType: String,
+    source: String,
+): String = when {
+    isRadar || rawType.equals("radar", ignoreCase = true) || source.equals("radar", ignoreCase = true) -> "radar"
+    isNumber || rawType.equals("number", ignoreCase = true) || source.equals("number", ignoreCase = true) -> "number"
+    rawType.contains("self", ignoreCase = true) || source.contains("self", ignoreCase = true) -> "self_registration"
+    rawType.contains("qr", ignoreCase = true) || source.contains("qr", ignoreCase = true) -> "qr"
+    else -> "qr"
+}
+
+internal fun mapRollcallError(
+    httpCode: Int,
+    errorCode: String?,
+    distanceMeters: Double? = null,
+): String {
+    return when (errorCode) {
+        "wrong_number_code" -> "签到口令不正确，请核对后重输"
+        "qr_code_expired" -> "课堂二维码已过期，请扫描老师屏幕上的最新二维码"
+        "invalid_qr_create_time", "invalid_create_time_hash" -> "二维码无效或已刷新，请重新扫描"
+        "rollcall_device_already_in_use" -> "当前设备已被其他账号用于本次签到"
+        "rollcall_already_closed" -> "本次点名已结束"
+        "rollcall_unknown_student" -> "您不在本次点名课程名单中"
+        "not_found_qr_rollcall" -> "未找到对应的二维码签到活动"
+        "no_request_data" -> "二维码缺少校验数据，请重新扫描"
+        "radar_out_of_rollcall_scope" -> {
+            val distHint = distanceMeters?.takeIf { it >= 0.0 }?.let { "（当前距离约 ${it.roundToInt()} 米）" }.orEmpty()
+            "未在老师点名有效范围内$distHint，请靠近教室后重试"
+        }
+        "rollcall_position_invalid" -> "获取到的经纬度位置无效，请重新定位后重试"
+        "rollcall_beacon_nonce_invalid",
+        "radar_signal_invalid_no_signal",
+        "radar_device_id_invalid",
+        "radar_signal_invalid_timestamp",
+        "radar_signal_invalid",
+        -> "雷达信号或蓝牙信标校验失败，请重试"
+        "invalid_ip_address" -> "当前网络 IP 不在允许签到范围内，请切换校园网/流量后重试"
+        else -> when (httpCode) {
+            404 -> "本次点名已结束或不存在"
+            400 -> "签到校验未通过，请重试"
+            else -> "签到失败（HTTP $httpCode）"
+        }
+    }
+}
 
 sealed interface CheckInApiResult {
     data class Success(val message: String) : CheckInApiResult
@@ -81,25 +130,28 @@ class TronClassApi(
     suspend fun getOngoingRollcalls(): Result<List<ActiveRollcall>> = withContext(Dispatchers.IO) {
         getJson("$baseUrl/api/radar/rollcalls?api_version=1.1.0").map { root ->
             val arr = root.optObj()?.optArr("rollcalls") ?: root.optArr() ?: return@map emptyList()
-            arr.mapNotNull { elem ->
+            val list = arr.mapNotNull { elem ->
                 val obj = elem.optObj() ?: return@mapNotNull null
                 val id = obj.optLong("rollcall_id") ?: obj.optLong("id") ?: return@mapNotNull null
                 val courseId = obj.optLong("course_id") ?: 0L
                 val status = obj.optStr("rollcall_status").ifBlank { obj.optStr("status") }
                 val isExpired = obj.optBool("is_expired") ?: false
-                if (isExpired || status.equals("on_call", ignoreCase = true)) {
+                if (isExpired ||
+                    status.equals("on_call", ignoreCase = true) ||
+                    status.equals("on_call_fine", ignoreCase = true)
+                ) {
                     return@mapNotNull null
                 }
                 val isNumber = obj.optBool("is_number") ?: false
                 val isRadar = obj.optBool("is_radar") ?: false
                 val rawType = obj.optStr("type")
                 val source = obj.optStr("source")
-                val resolvedType = when {
-                    isNumber || rawType == "number" || source == "number" -> "number"
-                    rawType.contains("qr", ignoreCase = true) || source.contains("qr", ignoreCase = true) -> "qr"
-                    isRadar -> "radar"
-                    else -> rawType.ifBlank { "number" }
-                }
+                val resolvedType = resolveOngoingRollcallType(
+                    isRadar = isRadar,
+                    isNumber = isNumber,
+                    rawType = rawType,
+                    source = source,
+                )
                 val courseName = obj.optStr("course_title")
                     .ifBlank { obj.optStr("course_name") }
                     .ifBlank { obj.optStr("title") }
@@ -122,6 +174,13 @@ class TronClassApi(
                     isNumber = isNumber,
                 )
             }
+            if (list.isNotEmpty()) {
+                val summary = list.joinToString("; ") {
+                    "id=${it.id},type=${it.type},radar=${it.isRadar},num=${it.isNumber},status=${it.status}"
+                }
+                DebugLogStore.log("ROLLCALL", "Ongoing rollcalls(${list.size}): $summary")
+            }
+            list
         }
     }
 
@@ -159,6 +218,29 @@ class TronClassApi(
         )
     }
 
+    suspend fun answerRadarRollcall(
+        rollcallId: Long,
+        position: RadarPosition,
+        deviceId: String,
+    ): CheckInApiResult = withContext(Dispatchers.IO) {
+        val body = buildJsonObject {
+            put("deviceId", deviceId)
+            put("latitude", position.latitude)
+            put("longitude", position.longitude)
+            position.speed?.let { put("speed", it) } ?: put("speed", JsonNull)
+            position.accuracy?.let { put("accuracy", it) } ?: put("accuracy", JsonNull)
+            position.altitude?.let { put("altitude", it) } ?: put("altitude", JsonNull)
+            position.altitudeAccuracy?.let { put("altitudeAccuracy", it) } ?: put("altitudeAccuracy", JsonNull)
+            position.heading?.let { put("heading", it) } ?: put("heading", JsonNull)
+        }.toString().toRequestBody(jsonMediaType)
+
+        executeCheckInPut(
+            url = "$baseUrl/api/rollcall/$rollcallId/answer?api_version=1.76",
+            body = body,
+            defaultSuccessMessage = "雷达定位签到成功 · 已记录本次考勤",
+        )
+    }
+
     private fun executeCheckInPut(
         url: String,
         body: okhttp3.RequestBody,
@@ -172,44 +254,35 @@ class TronClassApi(
                     return CheckInApiResult.Error("登录会话已过期，请重新登录后再试")
                 }
                 val obj = runCatching { json.parseToJsonElement(raw).optObj() }.getOrNull()
-                if (resp.isSuccessful) {
-                    val status = obj?.optStr("status").orEmpty()
-                    if (status.isBlank() || status == "on_call" || status == "on_call_fine") {
-                        return CheckInApiResult.Success(defaultSuccessMessage)
-                    }
-                }
                 val errCode = obj?.optStr("error_code")?.ifBlank { null }
                     ?: obj?.optStr("code")?.ifBlank { null }
-                    ?: obj?.optStr("message")?.ifBlank { null }
-                val mapped = mapRollcallError(resp.code, errCode)
+                val distance = obj?.optDouble("distance")
+                if (resp.isSuccessful && errCode == null) {
+                    val status = obj?.optStr("status").orEmpty()
+                    val statusName = obj?.optStr("status_name").orEmpty()
+                    val details = buildString {
+                        append(defaultSuccessMessage)
+                        if (status.equals("late", ignoreCase = true) || statusName.contains("迟到")) {
+                            append("（迟到）")
+                        }
+                        if (distance != null && distance >= 0.0) {
+                            append(" · 距点名位置约 ${distance.roundToInt()}m")
+                        }
+                    }
+                    return CheckInApiResult.Success(details)
+                }
+                val resolvedErrCode = errCode ?: obj?.optStr("message")?.ifBlank { null }
+                val mapped = mapRollcallError(resp.code, resolvedErrCode, distance)
                 CheckInApiResult.Error(
                     message = mapped,
-                    errorCode = errCode,
-                    isWrongCode = errCode == "wrong_number_code",
+                    errorCode = resolvedErrCode,
+                    isWrongCode = resolvedErrCode == "wrong_number_code",
                 )
             }
         } catch (_: IOException) {
             CheckInApiResult.Error("网络连接失败，请检查网络后重试")
         } catch (_: Exception) {
             CheckInApiResult.Error("签到请求异常，请稍后重试")
-        }
-    }
-
-    private fun mapRollcallError(httpCode: Int, errorCode: String?): String {
-        return when (errorCode) {
-            "wrong_number_code" -> "签到口令不正确，请核对后重输"
-            "qr_code_expired" -> "课堂二维码已过期，请扫描老师屏幕上的最新二维码"
-            "invalid_qr_create_time", "invalid_create_time_hash" -> "二维码无效或已刷新，请重新扫描"
-            "rollcall_device_already_in_use" -> "当前设备已被其他账号用于本次签到"
-            "rollcall_already_closed" -> "本次点名已结束"
-            "rollcall_unknown_student" -> "您不在本次点名课程名单中"
-            "not_found_qr_rollcall" -> "未找到对应的二维码签到活动"
-            "no_request_data" -> "二维码缺少校验数据，请重新扫描"
-            else -> when (httpCode) {
-                404 -> "本次点名已结束或不存在"
-                400 -> "签到校验未通过，请重试"
-                else -> "签到失败（HTTP $httpCode）"
-            }
         }
     }
 
@@ -1121,6 +1194,14 @@ class TronClassApi(
         val elem = this[key] ?: return null
         if (elem is JsonNull) return null
         return runCatching { elem.jsonPrimitive.booleanOrNull }.getOrNull()
+    }
+
+    private fun JsonObject.optDouble(key: String): Double? {
+        val elem = this[key] ?: return null
+        if (elem is JsonNull) return null
+        return runCatching {
+            elem.jsonPrimitive.doubleOrNull ?: elem.jsonPrimitive.contentOrNull?.toDoubleOrNull()
+        }.getOrNull()
     }
 
     private fun JsonObject.optScore(key: String): String? {

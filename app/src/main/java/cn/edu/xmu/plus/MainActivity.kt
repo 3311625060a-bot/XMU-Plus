@@ -1,12 +1,18 @@
 package cn.edu.xmu.plus
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.graphics.Color
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.core.content.ContextCompat
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -49,6 +55,31 @@ class MainActivity : ComponentActivity() {
             val isIndexingSearch by mainViewModel.isIndexingSearch.collectAsStateWithLifecycle()
             val scope = rememberCoroutineScope()
             var startupUpdateAvailable by remember { mutableStateOf<UpdateCheckResult.UpdateAvailable?>(null) }
+            val startupPermissionLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.RequestMultiplePermissions(),
+            ) { /* individual features also re-check and prompt if declined */ }
+
+            LaunchedEffect(Unit) {
+                val persisted = repo.themeSettings.first()
+                if (!persisted.startupPermissionsRequested) {
+                    val required = buildList {
+                        add(Manifest.permission.ACCESS_FINE_LOCATION)
+                        add(Manifest.permission.ACCESS_COARSE_LOCATION)
+                        add(Manifest.permission.CAMERA)
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            add(Manifest.permission.POST_NOTIFICATIONS)
+                        }
+                    }
+                    val missing = required.filter {
+                        ContextCompat.checkSelfPermission(this@MainActivity, it) != PackageManager.PERMISSION_GRANTED
+                    }
+                    repo.setStartupPermissionsRequested(true)
+                    if (missing.isNotEmpty()) {
+                        delay(350L)
+                        startupPermissionLauncher.launch(missing.toTypedArray())
+                    }
+                }
+            }
 
             LaunchedEffect(Unit) {
                 delay(2200L)
@@ -128,6 +159,7 @@ class MainActivity : ComponentActivity() {
                     onIndexSearchResources = mainViewModel::indexAllCoursesForSearch,
                     onSubmitPasscodeCheckIn = mainViewModel::submitPasscodeCheckIn,
                     onSubmitQrCheckIn = mainViewModel::submitQrCheckIn,
+                    onSubmitRadarCheckIn = mainViewModel::submitRadarCheckIn,
                     onResolvePickedFile = { uri -> mainViewModel.resolvePickedFile(this@MainActivity, uri) },
                     onSubmitHomework = { hwId, comment, files, subId, onProg ->
                         mainViewModel.submitHomeworkWithFiles(
