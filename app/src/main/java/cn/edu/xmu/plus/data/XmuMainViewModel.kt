@@ -2,6 +2,7 @@ package cn.edu.xmu.plus.data
 
 import android.app.Application
 import android.content.Context
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.compose.runtime.Immutable
@@ -13,6 +14,7 @@ import cn.edu.xmu.plus.auth.XmuAuthClient
 import cn.edu.xmu.plus.debug.DebugLogStore
 import cn.edu.xmu.plus.network.CheckInApiResult
 import cn.edu.xmu.plus.network.TronClassApi
+import cn.edu.xmu.plus.network.VideoUploadMetadata
 import cn.edu.xmu.plus.reminder.DdlNotificationHelper
 import cn.edu.xmu.plus.reminder.DdlReminderWorker
 import cn.edu.xmu.plus.widget.DdlGlanceWidget
@@ -629,22 +631,36 @@ class XmuMainViewModel(application: Application) : AndroidViewModel(application)
         pickedFiles.forEachIndexed { index, file ->
             onProgress(
                 (index.toFloat() / total) * 0.8f,
-                "正在上传附件 (${index + 1}/${pickedFiles.size})：${file.name}",
+                "正在准备并上传附件 (${index + 1}/${pickedFiles.size})：${file.name}",
             )
-            val bytes = readUriBytes(context, Uri.parse(file.uriString)).getOrElse {
+            val stagedFile = stageUriToTempFile(
+                context = context,
+                uri = Uri.parse(file.uriString),
+                fileName = file.name,
+            ).getOrElse {
                 return Result.failure(it)
             }
-            val uploaded = currentApi.uploadHomeworkFile(
-                fileName = file.name,
-                mimeType = file.mimeType,
-                bytes = bytes,
-                onProgress = { filePct ->
-                    onProgress(
-                        ((index + filePct) / total) * 0.8f,
-                        "正在上传附件 (${index + 1}/${pickedFiles.size})：${file.name}",
-                    )
-                },
-            ).getOrElse { return Result.failure(it) }
+            val uploaded = try {
+                val videoMeta = extractVideoMetadataIfApplicable(
+                    file = stagedFile,
+                    fileName = file.name,
+                    mimeType = file.mimeType,
+                )
+                currentApi.uploadHomeworkFile(
+                    fileName = file.name,
+                    mimeType = file.mimeType,
+                    file = stagedFile,
+                    videoMetadata = videoMeta,
+                    onProgress = { filePct ->
+                        onProgress(
+                            ((index + filePct) / total) * 0.8f,
+                            "正在上传附件 (${index + 1}/${pickedFiles.size})：${file.name}",
+                        )
+                    },
+                )
+            } finally {
+                runCatching { stagedFile.delete() }
+            }.getOrElse { return Result.failure(it) }
             uploadedIds.add(uploaded.id)
         }
 
@@ -810,6 +826,13 @@ class XmuMainViewModel(application: Application) : AndroidViewModel(application)
                 if (sizeIdx >= 0) size = cursor.getLong(sizeIdx)
             }
         }
+        if (size <= 0L) {
+            size = runCatching {
+                context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
+                    afd.length.takeIf { it > 0L }
+                }
+            }.getOrNull() ?: 0L
+        }
         val mime = context.contentResolver.getType(uri) ?: "application/octet-stream"
         return PickedLocalFile(
             uriString = uri.toString(),
@@ -819,13 +842,76 @@ class XmuMainViewModel(application: Application) : AndroidViewModel(application)
         )
     }
 
-    private suspend fun readUriBytes(context: Context, uri: Uri): Result<ByteArray> =
-        withContext(Dispatchers.IO) {
-            runCatching {
-                context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                    ?: error("无法读取选中的文件")
+    private suspend fun stageUriToTempFile(
+        context: Context,
+        uri: Uri,
+        fileName: String,
+    ): Result<File> = withContext(Dispatchers.IO) {
+        runCatching {
+            val tmpDir = File(context.cacheDir, "upload_tmp").apply { mkdirs() }
+            val cutoff = System.currentTimeMillis() - 60 * 60 * 1000L
+            tmpDir.listFiles()?.forEach { stale ->
+                if (stale.lastModified() < cutoff) stale.delete()
+            }
+            val safeName = fileName.replace(Regex("[^a-zA-Z0-9._\\-\\u4e00-\\u9fa5]"), "_")
+                .takeLast(80)
+                .ifBlank { "upload.bin" }
+            val dest = File(tmpDir, "stage_${System.nanoTime()}_$safeName")
+            try {
+                context.contentResolver.openInputStream(uri)?.use { input ->
+                    dest.outputStream().use { output ->
+                        val buf = ByteArray(16 * 1024)
+                        while (true) {
+                            val read = input.read(buf)
+                            if (read < 0) break
+                            output.write(buf, 0, read)
+                        }
+                    }
+                } ?: error("无法读取选中的文件")
+                if (!dest.exists() || dest.length() <= 0L) {
+                    error("所选文件内容为空，无法上传")
+                }
+                dest
+            } catch (t: Throwable) {
+                dest.delete()
+                throw t
             }
         }
+    }
+
+    private suspend fun extractVideoMetadataIfApplicable(
+        file: File,
+        fileName: String,
+        mimeType: String,
+    ): VideoUploadMetadata? = withContext(Dispatchers.IO) {
+        val ext = fileName.substringAfterLast('.', "").lowercase()
+        val isVideo = mimeType.startsWith("video/", ignoreCase = true) ||
+            ext in setOf("mp4", "mov", "m4v", "mkv", "webm", "avi", "3gp")
+        if (!isVideo) return@withContext null
+        runCatching {
+            val retriever = MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(file.absolutePath)
+                val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                    ?.toDoubleOrNull() ?: 0.0
+                val width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
+                    ?.toIntOrNull() ?: 0
+                val height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
+                    ?.toIntOrNull() ?: 0
+                if (durationMs > 0.0) {
+                    VideoUploadMetadata(
+                        durationSeconds = durationMs / 1000.0,
+                        width = width,
+                        height = height,
+                    )
+                } else {
+                    null
+                }
+            } finally {
+                runCatching { retriever.release() }
+            }
+        }.getOrNull()
+    }
 
     fun indexAllCoursesForSearch() {
         val currentApi = api ?: return

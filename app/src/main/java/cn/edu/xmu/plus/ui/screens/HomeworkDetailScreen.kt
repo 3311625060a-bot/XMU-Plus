@@ -655,7 +655,7 @@ private fun HomeworkSubmitSheet(
                             FilledTonalButton(
                                 onClick = {
                                     mediaPickerLauncher.launch(
-                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo),
                                     )
                                 },
                                 enabled = !uploading,
@@ -667,7 +667,7 @@ private fun HomeworkSubmitSheet(
                                     modifier = Modifier.size(16.dp),
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text("相册图片")
+                                Text("图片/视频")
                             }
                         }
 

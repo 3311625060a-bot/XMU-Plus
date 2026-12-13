@@ -216,7 +216,10 @@ fun InAppViewerScreen(
             val isConvertedPdf = !resolvedIsImage && !resolvedIsText && resolvedExt != "pdf" && resolved.pdfPreviewUrl != null
             val destName = if (isConvertedPdf) "${uploadId}_converted.pdf" else "${uploadId}_$safeName"
             val dest = File(cacheDir, destName)
-            val dlResult = if (dest.exists() && dest.length() > 0L) {
+            val expectedSize = resolved.sizeBytes
+            val cacheValid = dest.exists() && dest.length() > 0L &&
+                (isConvertedPdf || expectedSize <= 0L || dest.length() == expectedSize)
+            val dlResult = if (cacheValid) {
                 Result.success(dest)
             } else {
                 onDownloadFile(downloadTargetUrl, dest)
@@ -263,8 +266,11 @@ fun InAppViewerScreen(
 
     fun openExternal() {
         scope.launch {
-            val existing = cachedOriginalFile
-            if (existing != null && existing.exists()) {
+            val expectedSize = previewInfo?.sizeBytes ?: 0L
+            val existing = cachedOriginalFile?.takeIf {
+                it.exists() && (expectedSize <= 0L || it.length() == expectedSize)
+            }
+            if (existing != null) {
                 openLocalFileExternally(context, existing, displayFileName)
                 return@launch
             }

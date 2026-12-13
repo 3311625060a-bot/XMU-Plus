@@ -40,13 +40,17 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import okio.BufferedSink
 import java.io.File
 import java.io.IOException
+import java.io.RandomAccessFile
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 import kotlin.math.roundToInt
@@ -98,6 +102,74 @@ internal fun mapRollcallError(
     }
 }
 
+internal enum class UploadTargetStrategy {
+    CC_VIDEO,
+    S3_WRPC,
+    QINIU,
+    DIRECT_MULTIPART,
+}
+
+internal fun resolveUploadStrategy(
+    isCcVideo: Boolean,
+    storageType: String,
+    transcoder: String,
+    uploadUrl: String,
+): UploadTargetStrategy = when {
+    isCcVideo -> UploadTargetStrategy.CC_VIDEO
+    storageType.equals("S3", ignoreCase = true) && transcoder.equals("WRPC", ignoreCase = true) -> {
+        UploadTargetStrategy.S3_WRPC
+    }
+    uploadUrl.contains(".qiniup.com", ignoreCase = true) ||
+        uploadUrl.contains("up.qbox.me", ignoreCase = true) ||
+        uploadUrl.contains(".qiniu.com", ignoreCase = true) -> {
+        UploadTargetStrategy.QINIU
+    }
+    else -> UploadTargetStrategy.DIRECT_MULTIPART
+}
+
+data class VideoUploadMetadata(
+    val durationSeconds: Double,
+    val width: Int,
+    val height: Int,
+)
+
+private class CountingFileRequestBody(
+    private val file: File,
+    private val mediaType: MediaType?,
+    private val offset: Long = 0L,
+    private val byteCount: Long = file.length(),
+    private val onBytesWritten: (Long) -> Unit = {},
+) : RequestBody() {
+    override fun contentType(): MediaType? = mediaType
+
+    override fun contentLength(): Long = byteCount
+
+    override fun writeTo(sink: BufferedSink) {
+        val buf = ByteArray(16 * 1024)
+        var remaining = byteCount
+        var written = 0L
+        var lastReported = 0L
+        RandomAccessFile(file, "r").use { raf ->
+            if (offset > 0L) raf.seek(offset)
+            while (remaining > 0L) {
+                val toRead = minOf(buf.size.toLong(), remaining).toInt()
+                val read = raf.read(buf, 0, toRead)
+                if (read < 0) break
+                sink.write(buf, 0, read)
+                remaining -= read
+                written += read
+                if (written - lastReported >= 64 * 1024L || remaining == 0L) {
+                    lastReported = written
+                    onBytesWritten(written)
+                }
+            }
+        }
+        if (remaining > 0L) {
+            throw IOException("本地文件读取不完整（剩余 $remaining 字节）")
+        }
+    }
+}
+
 sealed interface CheckInApiResult {
     data class Success(val message: String) : CheckInApiResult
     data class Error(
@@ -107,23 +179,55 @@ sealed interface CheckInApiResult {
     ) : CheckInApiResult
 }
 
-class TronClassApi(
-    private val authClient: XmuAuthClient,
+class TronClassApi internal constructor(
+    private val baseUrl: String,
+    private val apiClient: OkHttpClient,
 ) {
+    constructor(authClient: XmuAuthClient) : this(
+        baseUrl = XmuAuthClient.LNT_BASE_URL,
+        apiClient = authClient.apiClient,
+    )
+
     private val json = Json {
         ignoreUnknownKeys = true
         isLenient = true
     }
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
-    private val baseUrl = XmuAuthClient.LNT_BASE_URL
+    private val baseHost: String? = baseUrl.toHttpUrlOrNull()?.host
     private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val cdnDownloadClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .followRedirects(false)
             .followSslRedirects(false)
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(45, TimeUnit.SECONDS)
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(5, TimeUnit.MINUTES)
+            .callTimeout(0, TimeUnit.MILLISECONDS)
+            .build()
+    }
+    private val lmsDownloadClient: OkHttpClient by lazy {
+        apiClient.newBuilder()
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(5, TimeUnit.MINUTES)
+            .callTimeout(0, TimeUnit.MILLISECONDS)
+            .build()
+    }
+    private val uploadStorageClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .connectTimeout(30, TimeUnit.SECONDS)
+            .writeTimeout(20, TimeUnit.MINUTES)
+            .readTimeout(5, TimeUnit.MINUTES)
+            .callTimeout(0, TimeUnit.MILLISECONDS)
+            .build()
+    }
+    private val lmsUploadClient: OkHttpClient by lazy {
+        apiClient.newBuilder()
+            .connectTimeout(30, TimeUnit.SECONDS)
+            .writeTimeout(20, TimeUnit.MINUTES)
+            .readTimeout(5, TimeUnit.MINUTES)
+            .callTimeout(0, TimeUnit.MILLISECONDS)
             .build()
     }
 
@@ -248,7 +352,7 @@ class TronClassApi(
     ): CheckInApiResult {
         return try {
             val req = Request.Builder().url(url).put(body).build()
-            authClient.apiClient.newCall(req).execute().use { resp ->
+            apiClient.newCall(req).execute().use { resp ->
                 val raw = resp.body?.string().orEmpty()
                 if (resp.code == 401 || isAuthRedirect(resp.code, resp.header("Location"))) {
                     return CheckInApiResult.Error("登录会话已过期，请重新登录后再试")
@@ -426,7 +530,7 @@ class TronClassApi(
                         .url("$baseUrl/api/course/activities-read/$homeworkId")
                         .post("{}".toRequestBody(jsonMediaType))
                         .build()
-                    authClient.apiClient.newCall(readReq).execute().close()
+                    apiClient.newCall(readReq).execute().close()
                 }
             }
 
@@ -743,7 +847,7 @@ class TronClassApi(
     suspend fun downloadUrlToFile(
         url: String,
         destFile: File,
-        maxBytes: Long = 64L * 1024 * 1024,
+        maxBytes: Long = 512L * 1024 * 1024,
     ): Result<File> = withContext(Dispatchers.IO) {
         try {
             destFile.parentFile?.mkdirs()
@@ -752,13 +856,12 @@ class TronClassApi(
                 val parsed = currentUrl.toHttpUrlOrNull()
                     ?: return@withContext Result.failure(IOException("无效的文件地址"))
                 val host = parsed.host
-                val isXmuHost = host.equals("xmu.edu.cn", ignoreCase = true) ||
-                    host.endsWith(".xmu.edu.cn", ignoreCase = true)
-                val client = if (isXmuHost) authClient.apiClient else cdnDownloadClient
+                val isProtectedHost = isBaseOrXmuHost(host)
+                val client = if (isProtectedHost) lmsDownloadClient else cdnDownloadClient
                 val req = Request.Builder().url(parsed).get().build()
 
                 client.newCall(req).execute().use { resp ->
-                    if (isXmuHost && (resp.code == 401 || isAuthRedirect(resp.code, resp.header("Location")))) {
+                    if (isProtectedHost && (resp.code == 401 || isAuthRedirect(resp.code, resp.header("Location")))) {
                         return@withContext Result.failure(SessionExpiredException())
                     }
                     if (resp.code in 300..399) {
@@ -794,6 +897,10 @@ class TronClassApi(
                             }
                         }
                     }
+                    if (contentLength > 0L && total != contentLength) {
+                        tmpFile.delete()
+                        return@withContext Result.failure(IOException("下载文件不完整（$total / $contentLength 字节），请重试"))
+                    }
                     if (destFile.exists()) destFile.delete()
                     if (!tmpFile.renameTo(destFile)) {
                         tmpFile.copyTo(destFile, overwrite = true)
@@ -806,6 +913,12 @@ class TronClassApi(
         } catch (e: Exception) {
             Result.failure(e)
         }
+    }
+
+    private fun isBaseOrXmuHost(host: String): Boolean {
+        return host.equals("xmu.edu.cn", ignoreCase = true) ||
+            host.endsWith(".xmu.edu.cn", ignoreCase = true) ||
+            (baseHost != null && host.equals(baseHost, ignoreCase = true))
     }
 
     suspend fun getCourseRollcallsOfStudent(
@@ -903,14 +1016,20 @@ class TronClassApi(
     suspend fun uploadHomeworkFile(
         fileName: String,
         mimeType: String,
-        bytes: ByteArray,
+        file: File,
+        videoMetadata: VideoUploadMetadata? = null,
         onProgress: (Float) -> Unit = {},
     ): Result<AttachmentFile> = withContext(Dispatchers.IO) {
         try {
-            onProgress(0.10f)
+            val fileSize = file.length()
+            if (!file.exists() || fileSize <= 0L) {
+                return@withContext Result.failure(IOException("待上传文件为空或不存在"))
+            }
+
+            onProgress(0.08f)
             val metaBody = buildJsonObject {
                 put("name", fileName)
-                put("size", bytes.size)
+                put("size", fileSize)
                 put("parent_type", "homework_submission")
                 put("parent_id", 0)
             }.toString().toRequestBody(jsonMediaType)
@@ -920,7 +1039,7 @@ class TronClassApi(
                 .post(metaBody)
                 .build()
 
-            val metaObj = authClient.apiClient.newCall(metaReq).execute().use { resp ->
+            val metaObj = apiClient.newCall(metaReq).execute().use { resp ->
                 if (resp.code == 401 || isAuthRedirect(resp.code, resp.header("Location"))) {
                     throw SessionExpiredException()
                 }
@@ -935,101 +1054,207 @@ class TronClassApi(
             val key = metaObj.optStr("key")
             val storageType = metaObj.optStr("storage_type")
             val transcoder = metaObj.optStr("transcoder")
+            val isCcVideo = metaObj.optBool("is_cc_video") ?: false
+            val ccInfoObj = metaObj.optObj("cc_info")
             val rawUploadUrl = metaObj.optStr("upload_url").ifBlank { metaObj.optStr("url") }
-            val resolvedUploadUrl = if (rawUploadUrl.startsWith("http")) rawUploadUrl else "$baseUrl$rawUploadUrl"
-            onProgress(0.25f)
+            val resolvedUploadUrl = when {
+                rawUploadUrl.isBlank() -> ""
+                rawUploadUrl.startsWith("http", ignoreCase = true) -> rawUploadUrl
+                rawUploadUrl.startsWith("/") -> "$baseUrl$rawUploadUrl"
+                else -> "$baseUrl/$rawUploadUrl"
+            }
+
+            val strategy = resolveUploadStrategy(
+                isCcVideo = isCcVideo,
+                storageType = storageType,
+                transcoder = transcoder,
+                uploadUrl = resolvedUploadUrl,
+            )
+            val targetHost = resolvedUploadUrl.toHttpUrlOrNull()?.host
+                ?: ccInfoObj?.optStr("chunkurl")?.toHttpUrlOrNull()?.host
+                ?: ""
+            DebugLogStore.log(
+                "UPLOAD",
+                "init id=$uploadId name=$fileName size=$fileSize strategy=${strategy.name} storage=$storageType transcoder=$transcoder cc=$isCcVideo host=$targetHost",
+            )
+            onProgress(0.20f)
 
             val safeMedia = runCatching { mimeType.toMediaType() }
                 .getOrElse { "application/octet-stream".toMediaType() }
 
-            when {
-                resolvedUploadUrl.contains(".qiniup.com") ||
-                    resolvedUploadUrl.contains("up.qbox.me") ||
-                    resolvedUploadUrl.contains(".qiniu.com") -> {
+            when (strategy) {
+                UploadTargetStrategy.CC_VIDEO -> {
+                    val metaUrl = ccInfoObj?.optStr("metaurl").orEmpty()
+                    val chunkUrl = ccInfoObj?.optStr("chunkurl").orEmpty()
+                    val videoId = ccInfoObj?.optStr("videoid").orEmpty()
+                    val userId = ccInfoObj?.optStr("userid").orEmpty()
+                    val serviceType = ccInfoObj?.optStr("servicetype").orEmpty()
+                    if (metaUrl.isBlank() || chunkUrl.isBlank() || videoId.isBlank()) {
+                        throw IOException("视频上传参数缺失（cc_info）")
+                    }
+                    val metaSep = if (metaUrl.contains('?')) "&" else "?"
+                    val ccMetaFullUrl = "${metaUrl}${metaSep}ccvid=${URLEncoder.encode(videoId, "UTF-8")}" +
+                        "&uid=${URLEncoder.encode(userId, "UTF-8")}" +
+                        "&filename=${URLEncoder.encode(fileName, "UTF-8")}" +
+                        "&filesize=$fileSize" +
+                        "&servicetype=${URLEncoder.encode(serviceType, "UTF-8")}"
+                    uploadStorageClient.newCall(Request.Builder().url(ccMetaFullUrl).get().build()).execute().use { mResp ->
+                        if (!mResp.isSuccessful) throw IOException("初始化视频分片信息失败（HTTP ${mResp.code}）")
+                    }
+
+                    val chunkSize = 4L * 1024 * 1024
+                    val chunkSep = if (chunkUrl.contains('?')) "&" else "?"
+                    val ccChunkEndpoint = "${chunkUrl}${chunkSep}ccvid=${URLEncoder.encode(videoId, "UTF-8")}"
+                    var offset = 0L
+                    while (offset < fileSize) {
+                        val len = minOf(chunkSize, fileSize - offset)
+                        val chunkBody = CountingFileRequestBody(
+                            file = file,
+                            mediaType = safeMedia,
+                            offset = offset,
+                            byteCount = len,
+                        ) { chunkWritten ->
+                            val overall = (offset + chunkWritten).toFloat() / fileSize
+                            onProgress(0.20f + 0.72f * overall)
+                        }
+                        val multipart = MultipartBody.Builder()
+                            .setType(MultipartBody.FORM)
+                            .addFormDataPart("file", fileName, chunkBody)
+                            .build()
+                        val upReq = Request.Builder()
+                            .url(ccChunkEndpoint)
+                            .header("Content-Range", "bytes $offset-${offset + len - 1}/$fileSize")
+                            .post(multipart)
+                            .build()
+                        uploadStorageClient.newCall(upReq).execute().use { upResp ->
+                            if (!upResp.isSuccessful) throw IOException("视频分片上传失败（HTTP ${upResp.code}）")
+                        }
+                        offset += len
+                    }
+                    val doneReq = Request.Builder()
+                        .url("$baseUrl/api/uploads/$uploadId/uploaded")
+                        .put("{}".toRequestBody(jsonMediaType))
+                        .build()
+                    lmsUploadClient.newCall(doneReq).execute().use { doneResp ->
+                        if (!doneResp.isSuccessful) throw IOException("确认视频上传完成失败（HTTP ${doneResp.code}）")
+                    }
+                }
+
+                UploadTargetStrategy.QINIU -> {
+                    if (resolvedUploadUrl.isBlank()) throw IOException("未获取到上传地址")
                     val encodedKey = URLEncoder.encode(key, "UTF-8")
                     val tokenObj = getJson("$baseUrl/api/uptoken?key=$encodedKey").getOrThrow().optObj()
                     val upToken = tokenObj?.optStr("uptoken").orEmpty()
                     if (upToken.isBlank()) throw IOException("获取七牛上传凭证失败")
 
+                    val fileBody = CountingFileRequestBody(file, safeMedia) { written ->
+                        onProgress(0.20f + 0.72f * (written.toFloat() / fileSize))
+                    }
                     val multipart = MultipartBody.Builder()
                         .setType(MultipartBody.FORM)
                         .addFormDataPart("key", key)
                         .addFormDataPart("token", upToken)
-                        .addFormDataPart("file", fileName, bytes.toRequestBody(safeMedia))
+                        .addFormDataPart("file", fileName, fileBody)
                         .build()
-
                     val upReq = Request.Builder().url(resolvedUploadUrl).post(multipart).build()
-                    authClient.apiClient.newCall(upReq).execute().use { upResp ->
+                    uploadStorageClient.newCall(upReq).execute().use { upResp ->
                         if (!upResp.isSuccessful) throw IOException("上传至云存储失败（HTTP ${upResp.code}）")
                     }
                 }
 
-                storageType.equals("S3", ignoreCase = true) && transcoder.equals("WRPC", ignoreCase = true) -> {
+                UploadTargetStrategy.S3_WRPC -> {
+                    if (resolvedUploadUrl.isBlank()) throw IOException("未获取到上传地址")
+                    val putBody = CountingFileRequestBody(file, safeMedia) { written ->
+                        onProgress(0.20f + 0.68f * (written.toFloat() / fileSize))
+                    }
                     val putReq = Request.Builder()
                         .url(resolvedUploadUrl)
-                        .put(bytes.toRequestBody(safeMedia))
+                        .put(putBody)
                         .build()
-                    authClient.apiClient.newCall(putReq).execute().use { putResp ->
+                    uploadStorageClient.newCall(putReq).execute().use { putResp ->
                         if (!putResp.isSuccessful) throw IOException("S3 上传失败（HTTP ${putResp.code}）")
                     }
-                    val cbReq = Request.Builder()
-                        .url("$baseUrl/api/uploads/$uploadId/callback")
-                        .post("{}".toRequestBody(jsonMediaType))
-                        .build()
-                    authClient.apiClient.newCall(cbReq).execute().close()
+                    onProgress(0.90f)
+                    notifyS3UploadComplete(uploadId)
                 }
 
-                else -> {
-                    val chunkSize = 4 * 1024 * 1024
-                    if (bytes.size <= chunkSize) {
-                        val multipart = MultipartBody.Builder()
-                            .setType(MultipartBody.FORM)
-                            .addFormDataPart("file", fileName, bytes.toRequestBody(safeMedia))
-                            .build()
-                        val upReq = Request.Builder().url(resolvedUploadUrl).post(multipart).build()
-                        authClient.apiClient.newCall(upReq).execute().use { upResp ->
-                            if (!upResp.isSuccessful) throw IOException("文件上传失败（HTTP ${upResp.code}）")
-                        }
-                    } else {
-                        var offset = 0
-                        while (offset < bytes.size) {
-                            val end = minOf(offset + chunkSize, bytes.size)
-                            val slice = bytes.copyOfRange(offset, end)
-                            val multipart = MultipartBody.Builder()
-                                .setType(MultipartBody.FORM)
-                                .addFormDataPart("file", fileName, slice.toRequestBody(safeMedia))
-                                .build()
-                            val upReq = Request.Builder()
-                                .url(resolvedUploadUrl)
-                                .header("Content-Range", "bytes $offset-${end - 1}/${bytes.size}")
-                                .post(multipart)
-                                .build()
-                            authClient.apiClient.newCall(upReq).execute().use { upResp ->
-                                if (!upResp.isSuccessful) throw IOException("分片上传失败（HTTP ${upResp.code}）")
-                            }
-                            offset = end
-                            onProgress(0.25f + 0.65f * (offset.toFloat() / bytes.size))
-                        }
-                        val doneReq = Request.Builder()
-                            .url("$baseUrl/api/uploads/$uploadId/uploaded")
-                            .put("{}".toRequestBody(jsonMediaType))
-                            .build()
-                        authClient.apiClient.newCall(doneReq).execute().close()
+                UploadTargetStrategy.DIRECT_MULTIPART -> {
+                    if (resolvedUploadUrl.isBlank()) throw IOException("未获取到上传地址")
+                    val fileBody = CountingFileRequestBody(file, safeMedia) { written ->
+                        onProgress(0.20f + 0.72f * (written.toFloat() / fileSize))
+                    }
+                    val multipart = MultipartBody.Builder()
+                        .setType(MultipartBody.FORM)
+                        .addFormDataPart("file", fileName, fileBody)
+                        .build()
+                    val upReq = Request.Builder().url(resolvedUploadUrl).post(multipart).build()
+                    val uploadHost = resolvedUploadUrl.toHttpUrlOrNull()?.host.orEmpty()
+                    val client = if (isBaseOrXmuHost(uploadHost)) lmsUploadClient else uploadStorageClient
+                    client.newCall(upReq).execute().use { upResp ->
+                        if (!upResp.isSuccessful) throw IOException("文件上传失败（HTTP ${upResp.code}）")
                     }
                 }
             }
 
+            if (videoMetadata != null) {
+                runCatching {
+                    val videoBody = buildJsonObject {
+                        put("resolution", "ORIGINAL")
+                        put("duration", videoMetadata.durationSeconds)
+                        put("height", videoMetadata.height)
+                        put("width", videoMetadata.width)
+                    }.toString().toRequestBody(jsonMediaType)
+                    val videoReq = Request.Builder()
+                        .url("$baseUrl/api/uploads/$uploadId/videos")
+                        .post(videoBody)
+                        .build()
+                    lmsUploadClient.newCall(videoReq).execute().use { vResp ->
+                        DebugLogStore.log("UPLOAD", "createUploadVideo id=$uploadId -> ${vResp.code}")
+                    }
+                }
+            }
+
+            DebugLogStore.log("UPLOAD", "completed id=$uploadId name=$fileName bytes=$fileSize")
             onProgress(1.0f)
             Result.success(
                 AttachmentFile(
                     id = uploadId,
                     name = fileName,
-                    sizeBytes = bytes.size.toLong(),
+                    sizeBytes = fileSize,
                     type = fileName.substringAfterLast('.', "").uppercase(),
                 ),
             )
         } catch (e: Exception) {
+            DebugLogStore.log("UPLOAD", "failed name=$fileName err=${e.message}", "ERR")
             Result.failure(e)
+        }
+    }
+
+    private fun notifyS3UploadComplete(uploadId: Long) {
+        val primaryReq = Request.Builder()
+            .url("$baseUrl/api/uploads/$uploadId/callback")
+            .post("{}".toRequestBody(jsonMediaType))
+            .build()
+        val primaryCode = lmsUploadClient.newCall(primaryReq).execute().use { it.code }
+        if (primaryCode in 200..299) {
+            DebugLogStore.log("UPLOAD", "s3 callback primary id=$uploadId -> $primaryCode")
+            return
+        }
+        val legacyBody = buildJsonObject {
+            put("file_key", uploadId)
+        }.toString().toRequestBody(jsonMediaType)
+        val fallbackReq = Request.Builder()
+            .url("$baseUrl/internal-api/upload/callback/$uploadId")
+            .post(legacyBody)
+            .build()
+        val fallbackCode = lmsUploadClient.newCall(fallbackReq).execute().use { it.code }
+        DebugLogStore.log(
+            "UPLOAD",
+            "s3 callback fallback id=$uploadId primary=$primaryCode fallback=$fallbackCode",
+            if (fallbackCode in 200..299) "INFO" else "ERR",
+        )
+        if (fallbackCode !in 200..299) {
+            throw IOException("S3 上传确认回调失败（HTTP $primaryCode / $fallbackCode）")
         }
     }
 
@@ -1062,7 +1287,7 @@ class TronClassApi(
                 reqBuilder.url("$baseUrl/api/course/activities/$homeworkId/submissions?retract=true").put(payload).build()
             }
 
-            authClient.apiClient.newCall(request).execute().use { resp ->
+            apiClient.newCall(request).execute().use { resp ->
                 if (resp.code == 401 || isAuthRedirect(resp.code, resp.header("Location"))) {
                     return@withContext Result.failure(SessionExpiredException())
                 }
@@ -1142,7 +1367,7 @@ class TronClassApi(
     private fun getJson(url: String): Result<JsonElement> {
         return try {
             val req = Request.Builder().url(url).get().build()
-            authClient.apiClient.newCall(req).execute().use { resp ->
+            apiClient.newCall(req).execute().use { resp ->
                 if (resp.code == 401 || isAuthRedirect(resp.code, resp.header("Location"))) {
                     return Result.failure(SessionExpiredException())
                 }
